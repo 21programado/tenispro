@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tenis 2 contra 2 · TV</title>
+<script src="/static/socket.io.min.js"></script>
+<style>
+  :root { --j1:#2bb8ff; --j2:#ff5d5d; --ok:#3ddc97; --bg:#080b10; --panel:#121823; }
+  * { box-sizing: border-box; }
+  body { margin:0; height:100vh; overflow:hidden; background:var(--bg); color:#e8edf5;
+         font-family: Bahnschrift, "Segoe UI", system-ui, sans-serif;
+         display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; }
+  #hud { width:min(92vw, calc((100vh - 190px) * 1.5)); display:grid; grid-template-columns:1fr auto 1fr; align-items:center; gap:16px; }
+  .card { display:flex; align-items:baseline; gap:12px; padding:6px 18px; background:var(--panel); border-radius:12px; border-bottom:4px solid; }
+  .card.j1 { border-color:var(--j1); justify-self:start; color:var(--j1); }
+  .card.j2 { border-color:var(--j2); justify-self:end; flex-direction:row-reverse; color:var(--j2); }
+  .card small { font-size:15px; color:#9aa7b8; }
+  .card b { font-size:clamp(40px, 7vh, 72px); line-height:1; font-variant-numeric:tabular-nums; transition:transform .15s; }
+  .card b.sube { transform:scale(1.35); }
+  #estado { font-size:clamp(14px, 2.2vh, 20px); text-align:center; color:var(--ok); min-width:0; }
+  canvas { width:min(92vw, calc((100vh - 190px) * 1.5)); aspect-ratio:3/2; background:#1f5c33; border-radius:10px; box-shadow:0 0 0 2px #1d2735, 0 20px 50px rgba(0,0,0,.6); }
+  #barra { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }
+  button { padding:8px 16px; font:inherit; font-size:15px; font-weight:600; border:0; border-radius:8px; cursor:pointer; background:#1b2533; color:#e8edf5; }
+  button:hover { background:#27344a; }
+  button:focus-visible { outline:3px solid var(--ok); outline-offset:2px; }
+  button.on { background:var(--ok); color:#06210f; }
+  #btn-revancha { display:none; background:var(--ok); color:#06210f; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div class="card j1"><small>Equipo azul</small><b id="s1">0</b></div>
+  <div id="estado">Esperando jugadores (0/4)</div>
+  <div class="card j2"><small>Equipo rojo</small><b id="s2">0</b></div>
+</div>
+<canvas id="cancha" width="1200" height="800"></canvas>
+<div id="barra">
+  <button id="btn-audio" class="on">Sonido: sí (M)</button>
+  <button data-v="normal">Normal</button><button data-v="rapido">Rápido</button>
+  <button id="btn-pausa">Pausa (P)</button>
+  <button id="btn-revancha">Revancha (R)</button>
+  <button id="btn-full">Pantalla completa (F)</button>
+</div>
+
+<script>
+const socket = io({ query: { tipo: "tv" } });
+const $ = (id) => document.getElementById(id);
+const cv = $("cancha"), ctx = cv.getContext("2d", { alpha: false });
+const C1 = "#2bb8ff", C2 = "#ff5d5d", BOLA = "#f4ff2b", BOLA_BORDE = "#0c2a14";  // pelota amarillo fluor con borde oscuro
+const CESPED_A = "#2f7d46", CESPED_B = "#348850", LINEA = "rgba(255,255,255,.92)";
+let E = null, urlMando = "", ultimo = { p1: 0, p2: 0 };
+
+// ---------- Cancha: se dibuja una sola vez y después solo se copia ----------
+const fondo = document.createElement("canvas");
+fondo.width = 1200; fondo.height = 800;
+(function pintarCancha() {
+  const g = fondo.getContext("2d");
+  g.scale(2, 2);
+  for (let i = 0; i < 12; i++) { g.fillStyle = i % 2 ? CESPED_B : CESPED_A; g.fillRect(i * 50, 0, 50, 400); }  // franjas de césped
+  g.strokeStyle = LINEA; g.lineWidth = 2.5;
+  g.strokeRect(6, 6, 588, 388);                                   // límites
+  g.beginPath();
+  g.moveTo(6, 40); g.lineTo(594, 40); g.moveTo(6, 360); g.lineTo(594, 360);   // laterales de simples
+  g.moveTo(140, 40); g.lineTo(140, 360); g.moveTo(460, 40); g.lineTo(460, 360); // líneas de saque
+  g.moveTo(140, 200); g.lineTo(460, 200);                          // línea central de saque
+  g.stroke();
+  g.strokeStyle = "rgba(255,255,255,.85)"; g.lineWidth = 3; g.setLineDash([5, 4]);   // red
+  g.beginPath(); g.moveTo(300, 6); g.lineTo(300, 394); g.stroke(); g.setLineDash([]);
+  g.fillStyle = "#fff"; g.beginPath(); g.arc(300, 6, 4, 0, 7); g.arc(300, 394, 4, 0, 7); g.fill();
+})();
+
+// ---------- Sonido (Web Audio, sin archivos) ----------
+let sonido = true;
+const audio = new (window.AudioContext || window.webkitAudioContext)();   // queda en pausa hasta el primer clic
+function iniciarAudio() { if (audio.state === "suspended") audio.resume(); }
+["click", "keydown", "touchstart"].forEach((ev) => document.addEventListener(ev, iniciarAudio));
+function tono(f, dur, tipo = "square", delay = 0, vol = 0.12, hasta = null) {
+  if (!sonido || audio.state !== "running") return;
+  const t = audio.currentTime + delay, o = audio.createOscillator(), g = audio.createGain();
+  o.type = tipo; o.frequency.setValueAtTime(f, t);
+  if (hasta) o.frequency.exponentialRampToValueAtTime(hasta, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g); g.connect(audio.destination); o.start(t); o.stop(t + dur);
+}
+
+// ---------- «OK Borbollón!!» ----------
+// Si existe static/ok_borbollon.mp3 (o .ogg / .wav, cambiá el nombre acá) suena ese archivo;
+// si no, la TV la dice con una voz en inglés del propio navegador (sin archivos ni internet).
+const FRASE_ARCHIVO = "/static/ok_borbollon.mp3";
+const FRASE_VOZ = "Okay! ... Bor-bo-yone!";   // escrito para que una voz en inglés lo pronuncie parecido
+function hablar() {
+  if (!("speechSynthesis" in window)) return;
+  const u = new SpeechSynthesisUtterance(FRASE_VOZ);
+  u.lang = "en-US"; u.pitch = 0.5; u.rate = 0.8; u.volume = 1;   // grave y pausada, como quien se prepara para el combate
+  const v = speechSynthesis.getVoices().find((x) => x.lang && x.lang.startsWith("en"));
+  if (v) u.voice = v;
+  speechSynthesis.cancel(); speechSynthesis.speak(u);
+}
+function frase() {
+  if (!sonido) return;
+  let usado = false;
+  const respaldo = () => { if (!usado) { usado = true; hablar(); } };
+  const a = new Audio(FRASE_ARCHIVO);
+  a.onerror = respaldo;
+  a.play().catch(respaldo);
+}
+
+socket.on("sonido", (d) => {
+  const t = d.tipo;
+  if (t === "inicio") frase();
+  else if (t === "paleta") tono(380 + Math.min(d.racha, 14) * 28, 0.08, "square");   // más agudo cuanto más larga la jugada
+  else if (t === "pared") tono(230, 0.06, "triangle");
+  else if (t === "gol") tono(300, 0.35, "sawtooth", 0, 0.14, 90);
+  else if (t === "cuenta") tono(440, 0.1, "sine", 0, 0.15);
+  else if (t === "saque") tono(880, 0.2, "sine", 0, 0.15);
+  else if (t === "victoria") [440, 554, 659, 880].forEach((f, i) => tono(f, i === 3 ? 0.5 : 0.12, "square", i * 0.13));
+});
+function alternarSonido() {
+  iniciarAudio(); sonido = !sonido;
+  $("btn-audio").textContent = sonido ? "Sonido: sí (M)" : "Sonido: no (M)";
+  $("btn-audio").classList.toggle("on", sonido);
+  tono(520, 0.08);
+}
+$("btn-audio").onclick = alternarSonido;
+
+// ---------- Controles ----------
+const revancha = () => socket.emit("revancha");
+$("btn-revancha").onclick = revancha;
+const pausar = () => socket.emit("pausar");
+$("btn-pausa").onclick = pausar;
+$("btn-full").onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+document.querySelectorAll("[data-v]").forEach((b) => (b.onclick = () => socket.emit("velocidad", { nivel: b.dataset.v })));
+document.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (k === "m") alternarSonido(); else if (k === "p") pausar(); else if (k === "r") revancha(); else if (k === "f") $("btn-full").click();
+});
+
+// ---------- Eventos del servidor ----------
+socket.on("info", (d) => (urlMando = d.url));
+socket.on("estado_sala", (d) => { $("estado").textContent = d.msg; $("estado").style.color = "var(--ok)"; });
+socket.on("actualizar_tv", (e) => {
+  E = e;
+  document.querySelectorAll("[data-v]").forEach((b) => b.classList.toggle("on", b.dataset.v === e.velocidad));
+  const bp = $("btn-pausa"), t = e.pausado ? "Reanudar (P)" : "Pausa (P)";
+  if (bp.textContent !== t) bp.textContent = t;
+  bp.classList.toggle("on", !!e.pausado);
+});
+socket.on("marcador", (m) => {
+  [["s1", m.p1, "p1"], ["s2", m.p2, "p2"]].forEach(([id, v, k]) => {
+    const el = $(id);
+    if (v > ultimo[k]) { el.classList.add("sube"); setTimeout(() => el.classList.remove("sube"), 180); }
+    ultimo[k] = v; el.textContent = v;
+  });
+  if (m.ganador) {
+    $("estado").textContent = `¡Ganó el equipo ${m.ganador === 1 ? "azul" : "rojo"}!`;
+    $("estado").style.color = m.ganador === 1 ? C1 : C2;
+  }
+  $("btn-revancha").style.display = m.ganador ? "inline-block" : "none";
+});
+
+// ---------- Dibujo (60 fps, independiente de los mensajes) ----------
+function texto(t, x, y, size, color, alpha = 1, borde = false) {
+  ctx.globalAlpha = alpha;
+  ctx.font = `700 ${size}px Bahnschrift, "Segoe UI", system-ui, sans-serif`;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  if (borde) { ctx.lineWidth = Math.max(3, size / 9); ctx.strokeStyle = "rgba(6,22,12,.85)"; ctx.lineJoin = "round"; ctx.strokeText(t, x, y); }
+  ctx.fillStyle = color; ctx.fillText(t, x, y); ctx.globalAlpha = 1;
+}
+function panel(x, y, w, h) { ctx.fillStyle = "rgba(6,22,12,.62)"; ctx.beginPath(); ctx.roundRect(x, y, w, h, 14); ctx.fill(); }
+function paleta(cx, top, color) {
+  ctx.fillStyle = color; ctx.beginPath(); ctx.roundRect(cx - 6, top, 12, E.ph, 5); ctx.fill();
+  ctx.lineWidth = 1.5; ctx.strokeStyle = "rgba(0,0,0,.4)"; ctx.stroke();
+}
+function estadoRoles(x, roles, y0, modoListo) {
+  roles.forEach((r, i) => {
+    const marca = modoListo ? (E.listos.includes(r) ? "✓ listo" : "…") : (E.conectados.includes(r) ? "● conectado" : "○ libre");
+    texto(`${E.nombres[r]}: ${marca}`, x, y0 + i * 30, 17, r <= 2 ? C1 : C2, 1, true);
+  });
+}
+function dibujar() {
+  requestAnimationFrame(dibujar);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(fondo, 0, 0);
+  if (!E) return;
+  ctx.setTransform(2, 0, 0, 2, 0, 0);
+
+  paleta(E.x1, E.y1, C1); paleta(E.x2, E.y2, C1);
+  paleta(E.x3, E.y3, C2); paleta(E.x4, E.y4, C2);
+
+  ctx.fillStyle = BOLA; ctx.beginPath(); ctx.arc(E.bola_x, E.bola_y, 8, 0, 7); ctx.fill();
+  ctx.lineWidth = 1.8; ctx.strokeStyle = BOLA_BORDE; ctx.stroke();
+
+  if (E.jugando && E.pausa > 0 && !E.pausado) {
+    if (E.pausa > 3) texto("¡OK BORBOLLÓN!", 300, 120, 50, "#fff", 1, true);
+    else texto(Math.ceil(E.pausa), 300, 120, 90, "#fff", 1, true);
+  }
+  if (!E.jugando && !E.ganador && E.completa) {
+    panel(120, 92, 360, 195);
+    texto("¡Preparados!", 300, 125, 34, "#fff", 1, true);
+    texto("Cada jugador toca «Estoy listo» en su celular", 300, 165, 15, "#dfe8f2");
+    estadoRoles(185, [1, 2], 225, true);
+    estadoRoles(415, [3, 4], 225, true);
+  } else if (!E.jugando && !E.ganador) {
+    panel(120, 92, 360, 215);
+    texto("Esperando jugadores", 300, 122, 26, "#fff", 1, true);
+    texto("Entrá desde el celular a", 300, 160, 15, "#dfe8f2");
+    texto(urlMando, 300, 187, 22, "#8dffc4", 1, true);
+    estadoRoles(185, [1, 2], 240, false);
+    estadoRoles(415, [3, 4], 240, false);
+  }
+  if (audio.state !== "running" && !E.jugando) texto("Hacé clic en esta pantalla una vez para activar el sonido", 300, 375, 14, "#fff", 0.95, true);
+  if (E.ganador) {
+    ctx.fillStyle = "rgba(6,22,12,.78)"; ctx.fillRect(0, 0, 600, 400);
+    texto(`Ganó el equipo ${E.ganador === 1 ? "azul" : "rojo"}`, 300, 180, 40, E.ganador === 1 ? C1 : C2, 1, true);
+    texto(`${E.puntos_p1} – ${E.puntos_p2}`, 300, 235, 26, "#fff");
+    if (E.listos.length) texto(`Listos para la revancha: ${E.listos.length}/4`, 300, 280, 15, "#dfe8f2");
+  }
+  if (E.pausado) {
+    ctx.fillStyle = "rgba(6,22,12,.78)"; ctx.fillRect(0, 0, 600, 400);
+    texto("PAUSA", 300, 185, 46, "#fff", 1, true);
+    texto("Se reanuda desde un celular o con la tecla P", 300, 235, 15, "#dfe8f2");
+  }
+}
+dibujar();
+</script>
+</body>
+</html>
