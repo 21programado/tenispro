@@ -26,7 +26,7 @@ MODO = "dobles"                   # "dobles": uno al fondo y otro adelantado, am
                                   # "zonas": cada jugador defiende una mitad (arriba/abajo) de su lado
 SEPARACION = 70                   # modo dobles: cuánto más adelante está la paleta de adelante (px)
 ZONA_H = ALTO / 2                 # modo zonas: altura que defiende cada jugador
-NECESARIOS = 4                    # jugadores para empezar (poné 2 para probar con dos celulares)
+NECESARIOS =2                   # jugadores para empezar (poné 2 para probar con dos celulares)
 PUNTOS_PARA_GANAR = 10
 VELOCIDADES = {"normal": 5.0, "rapido": 6.5}  # px por frame (a 60 fps)
 ACELERACION = 1.04   # la bola acelera un 4 % en cada golpe de paleta
